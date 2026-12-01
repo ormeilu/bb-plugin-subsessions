@@ -1,0 +1,61 @@
+{
+  "name": "bb-plugin-subsessions",
+  "version": "0.1.0",
+  "type": "module",
+  "engines": {
+    "bb": ">=0.50",
+    "bbPluginSdk": ">=0.6.157"
+  },
+  "bb": {
+    "name": "Subsessions",
+    "description": "Hand off part of a task to another agent and keep the decisions in your main thread. Fork the conversation or start a fresh session with a brief. Follow the linked sessions in the sidebar and exchange messages, results, and decisions. Requires BB 0.50 or later and configured BB agent providers.",
+    "branding": {
+      "icon": "GitBranch"
+    },
+    "server": "./server.ts",
+    "app": "./app.tsx"
+  },
+  "dependencies": {
+    "@radix-ui/react-slot": "^1.5.0",
+    "zod": "^4.6.5"
+  },
+  "devDependencies": {
+    "@get-bb/plugin-sdk": "0.6.157",
+    "@types/better-sqlite3": "^7.6.12",
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "better-sqlite3": "^12.0.0",
+    "class-variance-authority": "^0.7.1",
+    "clsx": "^2.1.1",
+    "cron-parser": "^5.5.0",
+    "hono": "^4.11.9",
+    "tailwind-merge": "^3.7.0",
+    "typescript": "^5.7.0"
+  },
+  "scripts": {
+    "check": "tsc --noEmit",
+    "test": "node --experimental-strip-types --test *.test.ts"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ormeilu/bb-plugin-subsessions.git"
+  },
+  "keywords": [
+    "bb-plugin",
+    "delegation",
+    "subagents",
+    "thread-forks",
+    "agent-coordination"
+  ],
+  "bbMarketplace": {
+    "category": "agents-and-providers",
+    "secondaryCategories": [
+      "thread-management"
+    ],
+    "screenshots": [
+      "./screenshots/sidebar.png"
+    ]
+  }
+}

@@ -35,7 +35,7 @@ function DelegationForm({ interaction, submit, cancel }: PluginPendingInteractio
       <div>
         <p className="font-medium [overflow-wrap:anywhere]">{proposal.title}</p>
         <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">
-          {[providerId, proposal.model, proposal.mode === "fork" ? "Fork conversation" : "Fresh session", workspace, proposal.base_ref].filter(Boolean).join(" · ")}
+          {[providerId, proposal.model, "New session", workspace, proposal.base_ref].filter(Boolean).join(" · ")}
         </p>
       </div>
       <div className="max-h-52 overflow-auto whitespace-pre-wrap [overflow-wrap:anywhere]" tabIndex={0} aria-label="Assignment and context">

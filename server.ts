@@ -132,38 +132,21 @@ export default function plugin(bb: BbPluginApi) {
     const environment = proposal.workspace === "worktree"
       ? {
           type: "host" as const,
+          hostId: (await bb.sdk.environments.get({ environmentId: controller.environmentId, signal })).hostId,
           workspace: {
             type: "managed-worktree" as const,
             baseBranch: proposal.base_ref ? { kind: "named" as const, name: proposal.base_ref } : { kind: "default" as const },
           },
         }
       : { type: "reuse" as const, environmentId: controller.environmentId };
-    const prompt = workerPrompt(controller.id, proposal);
-
-    if (proposal.mode === "fresh") {
-      const child = await threads.spawn({
-        projectId: controller.projectId, parentThreadId: controller.id, parentNotifications: "auto",
-        title: proposal.title, visibility: "visible", environment,
-        providerId, ...(proposal.model ? { model: proposal.model } : {}),
-        input: input(prompt), senderThreadId: controller.id,
-      });
-      return { threadId: child.id, link: link(child.id), status: child.status };
-    }
-
-    // Fork's API creates an independent thread. Link it before sending the first task.
-    const child = await threads.fork({
-      sourceThreadId: controller.id, title: proposal.title, environment, visibility: "visible",
+    signal?.throwIfAborted();
+    const child = await threads.spawn({
+      projectId: controller.projectId, parentThreadId: controller.id, parentNotifications: "auto",
+      title: proposal.title, visibility: "visible", environment,
+      providerId, ...(proposal.model ? { model: proposal.model } : {}),
+      input: input(workerPrompt(controller.id, proposal)), senderThreadId: controller.id,
     });
-    try {
-      await threads.update({ threadId: child.id, parentThreadId: controller.id });
-      // An input sent while the provider clones the session can stay in the provisioning queue.
-      await threads.wait({ threadId: child.id, status: "idle", timeoutMs: 45_000, signal });
-      signal?.throwIfAborted();
-      const result = await send(controller.id, child.id, prompt);
-      return { threadId: child.id, link: link(child.id), status: result.delivery };
-    } catch (error) {
-      return { threadId: child.id, link: link(child.id), status: "setup interrupted", error: errorText(error) };
-    }
+    return { threadId: child.id, link: link(child.id), status: child.status };
   }
 
   async function checkLaunch(controller: Thread, proposal: Proposal, signal?: AbortSignal) {
@@ -175,15 +158,12 @@ export default function plugin(bb: BbPluginApi) {
     const providers = await bb.sdk.providers.list({ signal });
     const provider = providers.find((candidate) => candidate.id === providerId);
     if (!provider?.available) return { error: `BB provider ${providerId} is unavailable.` };
-    if (proposal.mode === "fork" && !provider.capabilities.supportsFork) {
-      return { error: `BB provider ${providerId} cannot fork this session. Use a fresh session with a context brief.` };
-    }
     return { providerId };
   }
 
   bb.agents.registerTool({
     name: proposeTool,
-    description: "Show the user a delegation proposal. If approved, launch a visible BB subsession attached to this controller.",
+    description: "Show the user a delegation proposal. If approved, start a new BB session linked to this controller, using the supplied assignment and context as its first message.",
     presentation: { label: { pending: "Proposing delegation", completed: "Reviewed delegation proposal" } },
     parameters: proposalSchema,
     async execute(proposal, ctx) {
@@ -247,6 +227,28 @@ export default function plugin(bb: BbPluginApi) {
     },
   });
 
+  async function resolveDecision(caller: Thread, action: "approve" | "revise", id: string | undefined, message: string, signal?: AbortSignal) {
+    if (!id) throw new Error("Specify the decision ID to resolve.");
+    const decision = findDecision.get(id);
+    if (!decision || decision.controllerId !== caller.id) throw new Error("No pending decision with this ID belongs to this controller.");
+    const worker = await liveThread(decision.workerId, signal);
+    if (!belongsTo(worker, caller.id, caller.projectId) || !isWorker(worker)) {
+      throw new Error("The requesting subsession is no longer attached to this controller.");
+    }
+    if (delivering.has(id) || !findDecision.get(id)) throw new Error("This decision is already being resolved or is no longer pending.");
+    signal?.throwIfAborted();
+    delivering.add(id);
+    try {
+      const verdict = action === "approve" ? "approved" : "revisions requested";
+      const response = await send(caller.id, worker.id,
+        `[Subsessions: ${verdict} by controller ${link(caller.id)}]\nDecision ID: ${id}\n\n${message}`, "queue-if-active");
+      deleteDecision.run(id);
+      return { decisionId: id, verdict, delivery: response.delivery };
+    } finally {
+      delivering.delete(id);
+    }
+  }
+
   bb.agents.registerTool({
     name: decisionTool,
     description: "A subsession requests a decision and pauses the affected work. Only its controller can approve or ask for revisions.",
@@ -270,22 +272,10 @@ export default function plugin(bb: BbPluginApi) {
         }
       }
 
-      if (!decision_id) return toolError("Specify the decision ID to resolve.");
-      const decision = findDecision.get(decision_id);
-      if (!decision || decision.controllerId !== caller.id) return toolError("No pending decision with this ID belongs to this controller.");
-      const worker = await liveThread(decision.workerId, ctx.signal);
-      if (!belongsTo(worker, caller.id, caller.projectId) || !isWorker(worker)) return toolError("The requesting subsession is no longer attached to this controller.");
-      if (delivering.has(decision.id) || !findDecision.get(decision.id)) return toolError("This decision is already being resolved or is no longer pending.");
-      ctx.signal.throwIfAborted();
-      delivering.add(decision.id);
       try {
-        const verdict = action === "approve" ? "approved" : "revisions requested";
-        const response = await send(caller.id, worker.id,
-          `[Subsessions: ${verdict} by controller ${link(caller.id)}]\nDecision ID: ${decision.id}\n\n${message}`, "queue-if-active");
-        deleteDecision.run(decision.id);
-        return json({ decisionId: decision.id, verdict, delivery: response.delivery });
-      } finally {
-        delivering.delete(decision.id);
+        return json(await resolveDecision(caller, action, decision_id, message, ctx.signal));
+      } catch (error) {
+        return toolError(errorText(error));
       }
     },
   });
@@ -300,7 +290,7 @@ export default function plugin(bb: BbPluginApi) {
   }
 
   async function relayFork(thread: Thread, note: string) {
-    // BB relays lifecycle outcomes for spawned children. Source-derived forks are silent.
+    // BB relays lifecycle outcomes for new subsessions. Older subsessions created as forks still need this relay.
     if (!isLinkedFork(thread)) return false;
     try {
       await send(thread.id, thread.parentThreadId, `[Subsessions: ${link(thread.id)}]\n${note}`);
@@ -341,8 +331,25 @@ export default function plugin(bb: BbPluginApi) {
 
   bb.cli.register(defineCli({
     name: PLUGIN_ID,
-    summary: "Start and inspect subsessions for the current BB thread",
+    summary: "Start, inspect, and coordinate subsessions for the current BB thread",
     commands: {
+      decide: cliCommand({
+        summary: "Resolve a subsession decision from its controller thread",
+        positionals: [{ name: "id", description: "Pending decision ID", required: true }],
+        options: {
+          action: { type: "enum", values: ["approve", "revise"], description: "Approve the request or ask for revisions", required: true },
+          message: { type: "string", description: "Decision and rationale", required: true },
+          json: { type: "boolean", description: "Emit machine-readable JSON" },
+        },
+        async run({ positionals, options }, ctx) {
+          const id = threadId.safeParse(ctx.threadId);
+          if (!id.success) throw new Error("Run this command inside the controller's BB thread.");
+          const { decision_id, message } = decisionSchema.parse({ action: options.action, decision_id: positionals.id, message: options.message });
+          const caller = await liveThread(id.data, ctx.signal);
+          const result = await resolveDecision(caller, options.action, decision_id, message, ctx.signal);
+          return { exitCode: 0, stdout: options.json ? json(result) : `${result.decisionId}  ${result.verdict}  ${result.delivery}` };
+        },
+      }),
       start: cliCommand({
         summary: "Start a subsession when the user explicitly requests a launch",
         options: {
@@ -350,10 +357,9 @@ export default function plugin(bb: BbPluginApi) {
           title: { type: "string", description: "Short title for the subsession", required: true },
           task: { type: "string", description: "Assignment and expected result, up to 4,000 characters", required: true },
           context: { type: "string", description: "Additional context, up to 4,000 characters" },
-          mode: { type: "enum", values: ["fork", "fresh"], default: "fork", description: "Fork conversation history or start with a brief" },
           workspace: { type: "enum", values: ["shared", "worktree"], default: "shared", description: "Share the checkout or start a separate Git worktree" },
-          provider: { type: "string", description: "BB provider ID for a fresh session" },
-          model: { type: "string", description: "Exact model ID for a fresh session" },
+          provider: { type: "string", description: "BB provider ID. Defaults to the controller's provider" },
+          model: { type: "string", description: "Exact model ID for the subsession" },
           "base-ref": { type: "string", description: "Base branch or ref for a separate worktree" },
           json: { type: "boolean", description: "Emit machine-readable JSON" },
         },
@@ -361,7 +367,7 @@ export default function plugin(bb: BbPluginApi) {
           const id = threadId.safeParse(options.thread ?? ctx.threadId);
           if (!id.success) throw new Error("Use a BB thread or supply --thread <thread-id>.");
           const proposal = proposalSchema.parse({
-            title: options.title, task: options.task, context: options.context, mode: options.mode,
+            title: options.title, task: options.task, context: options.context,
             workspace: options.workspace, provider: options.provider, model: options.model, base_ref: options["base-ref"],
           });
           const controller = await liveThread(id.data, ctx.signal);
@@ -370,9 +376,8 @@ export default function plugin(bb: BbPluginApi) {
           ctx.signal?.throwIfAborted();
           const result = await launch(controller, proposal, checked.providerId, ctx.signal);
           return {
-            exitCode: result.error ? 1 : 0,
+            exitCode: 0,
             stdout: options.json ? json(result) : `${result.link}  ${result.status}`,
-            stderr: result.error,
           };
         },
       }),

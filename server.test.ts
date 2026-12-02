@@ -14,10 +14,10 @@ const worker = makeThreadResponse({
 const sibling = makeThreadResponse({ ...worker, id: "thr_sibling" });
 const unrelated = makeThreadResponse({ ...controller, id: "thr_unrelated" });
 const nativeFork = makeThreadResponse({
-  ...worker, parentThreadId: null, id: "thr_fork", originKind: "fork", sourceThreadId: controller.id,
+  ...worker, id: "thr_fork", originKind: "fork", sourceThreadId: controller.id,
 });
-const proposal = { title: "Review the parser", task: "Inspect the parser and report defects.", mode: "fork", workspace: "shared" };
-const provider = { available: true, capabilities: { supportsFork: true } };
+const proposal = { title: "Review the parser", task: "Inspect the parser and report defects.", workspace: "shared" };
+const provider = { available: true, capabilities: { supportsFork: false } };
 
 type Thread = typeof controller;
 
@@ -28,6 +28,10 @@ function setup(t: TestContext) {
     pluginId: "subsessions",
     agentSkillIds: ["subsessions"],
     sdk: {
+      environments: { get: async ({ environmentId }) => {
+        assert.equal(environmentId, controller.environmentId);
+        return { hostId: "host_controller" };
+      } },
       providers: { list: async () => [{ id: "codex", ...provider }, { id: "claude-code", ...provider }] },
       threads: {
         get: async ({ threadId }) => {
@@ -36,20 +40,8 @@ function setup(t: TestContext) {
           return thread;
         },
         list: async (args) => [...threads.values()].filter((thread) => thread.parentThreadId === args?.parentThreadId),
-        fork: async () => {
-          threads.set(nativeFork.id, nativeFork);
-          return nativeFork;
-        },
         spawn: async () => worker,
-        update: async ({ threadId, parentThreadId }) => {
-          const before = threads.get(threadId);
-          assert.ok(before);
-          const updated = { ...before, parentThreadId: parentThreadId ?? null };
-          threads.set(threadId, updated);
-          return updated;
-        },
         send: async () => ({ ok: true, delivery: "sent", messageSequence: 1 }),
-        wait: async () => ({ matched: true }),
         events: { list: async () => [latestCompletion] },
       },
     },
@@ -85,22 +77,23 @@ test("a declined proposal cannot launch a session", async (t) => {
   const [form] = harness.inspection.pendingInteractions;
   assert.equal(form.threadId, controller.id);
   assert.deepEqual(form.payload, { providerId: "codex", proposal });
-  assert.equal(callsTo("fork").length, 0);
+  assert.equal(callsTo("spawn").length, 0);
   harness.behavior.submitInteraction(form.id, { approved: false });
   assert.equal(parseResult(await pending).status, "declined");
-  assert.equal(callsTo("fork").length, 0);
+  assert.equal(callsTo("spawn").length, 0);
   assertToolError(await call("propose", proposal, worker));
 });
 
 test("a fresh session carries the brief to the chosen provider and uses the selected ref", async (t) => {
   const { harness, call, callsTo } = setup(t);
   const pending = call("propose", {
-    ...proposal, mode: "fresh", provider: "claude-code", model: "sonnet", workspace: "worktree",
+    ...proposal, provider: "claude-code", model: "sonnet", workspace: "worktree",
     base_ref: "refs/heads/topic", context: "The grammar is in src/grammar.ts.",
   });
   await setImmediate();
   harness.behavior.submitInteraction(harness.inspection.pendingInteractions[0].id, { approved: true });
   assert.equal(parseResult(await pending).threadId, worker.id);
+  assert.equal(callsTo("fork").length, 0);
   const [[request]] = callsTo("spawn") as Array<[{
     providerId: string; model: string; parentThreadId: string; originPluginId: string;
     environment: unknown; input: Array<{ text: string }>;
@@ -110,35 +103,26 @@ test("a fresh session carries the brief to the chosen provider and uses the sele
   assert.equal(request.parentThreadId, controller.id);
   assert.equal(request.originPluginId, "subsessions");
   assert.deepEqual(request.environment, {
-    type: "host", workspace: { type: "managed-worktree", baseBranch: { kind: "named", name: "refs/heads/topic" } },
+    type: "host", hostId: "host_controller",
+    workspace: { type: "managed-worktree", baseBranch: { kind: "named", name: "refs/heads/topic" } },
   });
+  assert.equal(request.input.length, 1);
+  assert.ok(request.input[0].text.includes(proposal.task));
   assert.match(request.input[0].text, /src\/grammar\.ts/);
   await harness.behavior.emitThreadEvent("thread.idle", { thread: worker, lastAssistantText: "Fresh child results are relayed by BB." });
   assert.equal(callsTo("send").length, 0);
 });
 
-test("the native fork is linked before dispatch and its result is routed to the controller", async (t) => {
-  const { harness, threads, call, callsTo, completeForkTurn } = setup(t);
-  const pending = call("propose", proposal);
-  await setImmediate();
-  harness.behavior.submitInteraction(harness.inspection.pendingInteractions[0].id, { approved: true });
-  assert.equal(parseResult(await pending).threadId, nativeFork.id);
-  const calls = harness.inspection.sdk.calls;
-  assert.deepEqual(calls.map((call) => call.path).filter((path) => /^threads\.(fork|update|wait|send)$/.test(path)),
-    ["threads.fork", "threads.update", "threads.wait", "threads.send"]);
-  assert.match(JSON.stringify(callsTo("fork")), /"sourceThreadId":"thr_controller"/);
-  assert.match(JSON.stringify(callsTo("send")), /Inspect the parser/);
-  const linkedFork = threads.get(nativeFork.id);
-  assert.ok(linkedFork);
-  assert.equal(linkedFork.parentThreadId, controller.id);
-  await harness.behavior.emitThreadEvent("thread.idle", { thread: linkedFork, lastAssistantText: "Inherited reply." });
-  assert.equal(callsTo("send").length, 1);
+test("an existing linked fork still routes each new result to the controller once", async (t) => {
+  const { harness, callsTo, completeForkTurn } = setup(t);
+  await harness.behavior.emitThreadEvent("thread.idle", { thread: nativeFork, lastAssistantText: "Inherited reply." });
+  assert.equal(callsTo("send").length, 0);
   completeForkTurn();
-  await harness.behavior.emitThreadEvent("thread.idle", { thread: linkedFork, lastAssistantText: "Found one defect." });
+  await harness.behavior.emitThreadEvent("thread.idle", { thread: nativeFork, lastAssistantText: "Found one defect." });
   assert.match(JSON.stringify(callsTo("send").at(-1)), /Found one defect/);
   assert.match(JSON.stringify(callsTo("send").at(-1)), /"threadId":"thr_controller"/);
-  await harness.behavior.emitThreadEvent("thread.idle", { thread: linkedFork, lastAssistantText: "Found one defect." });
-  assert.equal(callsTo("send").length, 2);
+  await harness.behavior.emitThreadEvent("thread.idle", { thread: nativeFork, lastAssistantText: "Found one defect." });
+  assert.equal(callsTo("send").length, 1);
 });
 
 test("the controller and siblings can message their team; unrelated threads cannot", async (t) => {
@@ -173,17 +157,39 @@ test("a workspace change invalidates a proposal awaiting user approval", async (
   threads.set(controller.id, { ...controller, environmentId: "env_changed" });
   harness.behavior.submitInteraction(harness.inspection.pendingInteractions[0].id, { approved: true });
   assert.equal(parseResult(await pending).status, "stale proposal");
-  assert.equal(callsTo("fork").length, 0);
+  assert.equal(callsTo("spawn").length, 0);
 });
 
-test("an explicit CLI launch forks and attaches to the invoking BB thread", async (t) => {
-  const { harness, threads, callsTo } = setup(t);
+test("the CLI decision fallback requires the same controller and clears the pending decision", async (t) => {
+  const { harness, call, callsTo } = setup(t);
+  const { decisionId } = parseResult(await call("decision", { action: "request", message: "May I change the target?" }, worker));
+  const args = ["decide", decisionId, "--action", "approve", "--message", "Use the new target.", "--json"];
+  assert.notEqual((await harness.behavior.runCli(args, { threadId: sibling.id })).exitCode, 0);
+  const result = await harness.behavior.runCli(args, { threadId: controller.id });
+  assert.equal(result.exitCode, 0, result.stderr);
+  assert.equal(parseResult(result.stdout).verdict, "approved");
+  assert.notEqual((await harness.behavior.runCli(args, { threadId: controller.id })).exitCode, 0);
+  assert.equal(callsTo("send").length, 2);
+});
+
+test("the CLI starts a new session with the brief in the invoking thread's checkout", async (t) => {
+  const { harness, callsTo } = setup(t);
   const result = await harness.behavior.runCli([
     "start", "--title", proposal.title, "--task", proposal.task, "--json",
   ], { threadId: controller.id });
   assert.equal(result.exitCode, 0, result.stderr);
-  assert.equal(parseResult(result.stdout).threadId, nativeFork.id);
-  assert.equal(threads.get(nativeFork.id)?.parentThreadId, controller.id);
-  assert.equal(callsTo("send").length, 1);
+  assert.equal(parseResult(result.stdout).threadId, worker.id);
+  const [[request]] = callsTo("spawn") as Array<[{
+    providerId: string; parentThreadId: string; parentNotifications: string; senderThreadId: string;
+    environment: unknown; input: Array<{ text: string }>;
+  }]>;
+  assert.equal(request.providerId, controller.providerId);
+  assert.equal(request.parentThreadId, controller.id);
+  assert.equal(request.senderThreadId, controller.id);
+  assert.equal(request.parentNotifications, "auto");
+  assert.deepEqual(request.environment, { type: "reuse", environmentId: controller.environmentId });
+  assert.ok(request.input[0].text.includes(proposal.task));
+  assert.equal(callsTo("fork").length, 0);
+  assert.equal(callsTo("send").length, 0);
   assert.equal(harness.inspection.pendingInteractions.length, 0);
 });

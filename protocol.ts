@@ -11,16 +11,12 @@ const modelId = z.string().trim().min(1).max(150);
 export const proposalSchema = z.object({
   title: text(120).describe("A short title for one independently actionable assignment"),
   task: text(MAX_MESSAGE).describe("The assignment, boundaries, expected result and checkpoints"),
-  context: text(MAX_MESSAGE).optional().describe("Relevant facts from the parent, especially for a fresh session"),
-  mode: z.enum(["fork", "fresh"]).describe("Fork the provider session or start a fresh agent with the supplied brief"),
-  provider: modelId.optional().describe("BB provider ID for a fresh session. Defaults to the controller's provider"),
-  model: modelId.optional().describe("Exact model ID for a fresh session"),
+  context: text(MAX_MESSAGE).optional().describe("Relevant facts from the parent that the worker needs to carry out the assignment"),
+  provider: modelId.optional().describe("BB provider ID. Defaults to the controller's provider"),
+  model: modelId.optional().describe("Exact model ID for the subsession"),
   workspace: z.enum(["shared", "worktree"]).describe("Use the same checkout or create a separate Git worktree"),
   base_ref: text(255).optional().describe("Base branch or ref for a separate worktree. Defaults to the project default"),
 }).superRefine((proposal, ctx) => {
-  if (proposal.mode === "fork" && (proposal.provider || proposal.model)) {
-    ctx.addIssue({ code: "custom", path: ["mode"], message: "A native fork inherits provider and model. Choose fresh to change either." });
-  }
   if (proposal.workspace === "shared" && proposal.base_ref) {
     ctx.addIssue({ code: "custom", path: ["base_ref"], message: "A base ref only applies to a new worktree." });
   }

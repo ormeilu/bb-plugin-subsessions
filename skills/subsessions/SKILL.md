@@ -1,6 +1,6 @@
 ---
 name: subsessions
-description: Propose and coordinate a delegated BB thread, forked from the current conversation or started with a different agent. Use when delegating follow-up work or acting as the controller or worker of a linked subsession.
+description: Propose and coordinate a new BB child session with a focused assignment. Use when delegating follow-up work or acting as the controller or worker of a linked subsession.
 ---
 
 # BB Subsessions
@@ -9,13 +9,15 @@ description: Propose and coordinate a delegated BB thread, forked from the curre
 
 When a separate agent would help with an independently actionable part of the task, propose one assignment through `subsessions_propose`. The user sees the assignment, its context, provider and workspace in the composer. The tool returns a waiting notice and later delivers the decision and child thread ID. Wait for that result before proposing the same assignment again. If the user declines, continue within the original request.
 
-When the user explicitly asks to launch a subsession now, use `bb subsessions start --title <title> --task <assignment>`. It creates a linked BB thread immediately and defaults to a native fork in the same checkout. Check `bb subsessions start --help` for provider, context and workspace options.
+When the user explicitly asks to launch a subsession now, use `bb subsessions start --title <title> --task <assignment>`. It creates a new linked BB thread immediately in the same checkout by default. Check `bb subsessions start --help` for provider, context and workspace options.
 
-- Use `mode: "fork"` for the controller's existing provider session. BB handles the native transcript fork. Put facts from the in-progress turn that the worker needs in `context`.
-- Use `mode: "fresh"` to choose another provider or model, or to start without conversation history. Include a self-contained brief. Use `bb provider list` and `bb provider models` to find valid IDs when needed.
+- Include a self-contained `task` and put relevant facts in `context` (`--context` in the CLI). The worker starts without the controller's conversation history.
+- The controller's provider is the default. Set `provider` or `model` to choose another agent configuration. Use `bb provider list` and `bb provider models` to find valid IDs when needed.
 - Pick `workspace: "shared"` for read-only work or work with explicitly disjoint write scopes. Use `"worktree"` for isolated Git edits. A separate worktree starts from commits and does not include uncommitted changes. Provide `base_ref` when the work needs a particular committed ref.
 
 Define expected output and which choices need review. Continue independent work. Use `subsessions_status` to inspect child status and outstanding decisions. Workers can finish more than one turn. Check the actual result and integrate the work in this thread. When a worker requests a decision, read its argument, decide within the user's mandate, and send `subsessions_decision` with `action: "approve"` or `"revise"` and the request's `decision_id`. Ask the user about choices outside that mandate.
+
+When the tool is unavailable in the current controller session, use `bb subsessions decide <decision-id> --action approve --message <decision>` from that thread. Use `--action revise` to ask the worker for revisions.
 
 ## Worker
 

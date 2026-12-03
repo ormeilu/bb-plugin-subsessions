@@ -6,11 +6,13 @@ A BB agent can propose handing off a focused assignment to a visible child threa
 
 Ask an agent something like “Propose a subsession to review this design in Claude Code. Keep implementation and integration here.” Open a child from BB's thread sidebar or by its `@thread:…` link. You can steer it directly from its conversation.
 
-For an explicit launch, use `bb subsessions start --title "Review the design" --task "Read the design and report gaps."` from a BB thread. It starts a new child session in the same checkout by default. Run `bb subsessions start --help` for provider and workspace options.
+For an explicit launch, use `bb subsessions start --title "Review the design" --task "Read the design and report gaps."` from a BB thread. It starts a new child session in the same checkout by default. Run `bb subsessions start --help` for launch options.
+
+A subsession uses the controller's provider, model and effort by default. On another provider, BB resolves omitted values for that provider. An agent can set `provider`, `model`, `reasoning_level`, `service_tier`, `permission_mode` and `session_options` in `subsessions_propose`. The approval card shows the chosen settings. The CLI has `--provider`, `--model`, `--reasoning-level` (also `--effort`), `--service-tier`, `--permission-mode` and repeatable `--option id=value`. Use `bb provider models` to check the model's available values.
 
 | Capability | How it works |
 | --- | --- |
-| Context | Each subsession starts with an empty conversation. Its first message contains the assignment and any context the controller supplies. The controller's provider is the default, and the controller can select a provider or model for the child. |
+| Context | Each subsession starts with an empty conversation. Its first message contains the assignment and any context the controller supplies. |
 | Workspace | A shared checkout sees current files, including uncommitted edits. A separate managed Git worktree starts from the specified ref or the project's default branch. |
 | Coordination | `subsessions_message` uses BB's message delivery. Controller, children and siblings in the same team can pass updates while work runs and reopen an idle session. |
 | Decisions | A worker calls `subsessions_decision` to ask about a consequential choice. The controller alone can resolve that request through the plugin. The response is queued for the worker. Decision requests survive plugin reloads in BB's plugin database. A decision controls the delegated workflow. Provider permissions and workspace access continue to follow BB settings. |
@@ -31,7 +33,7 @@ Claude Code's agent teams use separate agent sessions with a lead, peer messagin
 Search for **Subsessions** in BB Community, or install the release directly.
 
 ```sh
-bb plugin install git:https://github.com/ormeilu/bb-plugin-subsessions.git@v0.2.0
+bb plugin install git:https://github.com/ormeilu/bb-plugin-subsessions.git@v0.3.0
 ```
 
 In v0.2.0, remove `--mode` from existing `bb subsessions start` commands. Each launch starts a new session.

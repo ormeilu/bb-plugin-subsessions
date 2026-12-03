@@ -28,14 +28,24 @@ function DelegationForm({ interaction, submit, cancel }: PluginPendingInteractio
     </div>;
   }
 
-  const { proposal, providerId } = parsed.data;
+  const { proposal, providerId, model, reasoningLevel } = parsed.data;
   const workspace = proposal.workspace === "shared" ? "Current checkout" : "New Git worktree";
+  const execution = [
+    `Model: ${model ?? proposal.model ?? "BB default"}`,
+    `Effort: ${reasoningLevel ?? proposal.reasoning_level ?? "BB default"}`,
+    ...(proposal.service_tier ? [`Service tier: ${proposal.service_tier}`] : []),
+    ...(proposal.permission_mode ? [`Permissions: ${proposal.permission_mode}`] : []),
+    ...Object.entries(proposal.session_options ?? {}).map(([id, value]) => `${id}=${value}`),
+  ];
   return (
     <section aria-label="Delegation proposal" className="space-y-3 px-3 py-2 text-sm">
       <div>
         <p className="font-medium [overflow-wrap:anywhere]">{proposal.title}</p>
         <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">
-          {[providerId, proposal.model, "New session", workspace, proposal.base_ref].filter(Boolean).join(" · ")}
+          {[providerId, workspace, proposal.base_ref].filter(Boolean).join(" · ")}
+        </p>
+        <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">
+          {execution.join(" · ")}
         </p>
       </div>
       <div className="max-h-52 overflow-auto whitespace-pre-wrap [overflow-wrap:anywhere]" tabIndex={0} aria-label="Assignment and context">

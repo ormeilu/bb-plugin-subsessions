@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { cliCommand, defineCli, type BbPluginApi, type PluginAgentToolResult } from "@get-bb/plugin-sdk";
 import {
   APPROVAL_FORM, MAX_MESSAGE, PLUGIN_ID, approvalValue, decisionSchema, messageSchema,
-  proposalSchema, statusSchema, threadId, type Proposal,
+  permissionMode, proposalSchema, statusSchema, threadId, type Proposal,
 } from "./protocol.ts";
 
 const proposeTool = "subsessions_propose";
@@ -12,6 +12,7 @@ const decisionTool = "subsessions_decision";
 const pageSize = 20;
 
 type Thread = Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["get"]>>;
+type Execution = { providerId: string; model?: string; reasoningLevel?: string };
 type Decision = { id: string; workerId: string; controllerId: string; message: string };
 
 const input = (text: string) => [{ type: "text" as const, text, mentions: [] }];
@@ -26,6 +27,16 @@ function bounded(text: string, limit = MAX_MESSAGE): string {
 
 function isWorker(thread: Pick<Thread, "originPluginId">): boolean {
   return thread.originPluginId === PLUGIN_ID;
+}
+
+function parseSessionOptions(assignments: readonly string[]) {
+  return Object.fromEntries(assignments.map((assignment) => {
+    const separator = assignment.indexOf("=");
+    const key = assignment.slice(0, separator).trim();
+    const value = assignment.slice(separator + 1);
+    if (separator < 1 || !key || !value) throw new Error("Use --option <id>=<value>.");
+    return [key, value === "true" ? true : value === "false" ? false : value];
+  }));
 }
 
 function workerPrompt(controllerId: string, proposal: Proposal) {
@@ -127,7 +138,7 @@ export default function plugin(bb: BbPluginApi) {
     };
   }
 
-  async function launch(controller: Thread, proposal: Proposal, providerId: string, signal?: AbortSignal) {
+  async function launch(controller: Thread, proposal: Proposal, execution: Execution, signal?: AbortSignal) {
     if (controller.environmentId === null) throw new Error("The controller has no workspace.");
     const environment = proposal.workspace === "worktree"
       ? {
@@ -143,7 +154,10 @@ export default function plugin(bb: BbPluginApi) {
     const child = await threads.spawn({
       projectId: controller.projectId, parentThreadId: controller.id, parentNotifications: "auto",
       title: proposal.title, visibility: "visible", environment,
-      providerId, ...(proposal.model ? { model: proposal.model } : {}),
+      ...execution,
+      ...(proposal.service_tier && { serviceTier: proposal.service_tier }),
+      ...(proposal.permission_mode && { permissionMode: proposal.permission_mode }),
+      ...(proposal.session_options && { sessionOptions: proposal.session_options }),
       input: input(workerPrompt(controller.id, proposal)), senderThreadId: controller.id,
     });
     return { threadId: child.id, link: link(child.id), status: child.status };
@@ -155,10 +169,19 @@ export default function plugin(bb: BbPluginApi) {
       return { error: "This thread needs a ready workspace and permission to add a child thread in BB." };
     }
     const providerId = proposal.provider ?? controller.providerId;
-    const providers = await bb.sdk.providers.list({ signal });
+    const providers = await bb.sdk.providers.list({ environmentId: controller.environmentId, signal });
     const provider = providers.find((candidate) => candidate.id === providerId);
     if (!provider?.available) return { error: `BB provider ${providerId} is unavailable.` };
-    return { providerId };
+    const parentOptions = providerId === controller.providerId && (!proposal.model || !proposal.reasoning_level)
+      ? await threads.defaultExecutionOptions({ threadId: controller.id, signal })
+      : null;
+    const model = proposal.model ?? parentOptions?.model;
+    const reasoningLevel = proposal.reasoning_level ?? parentOptions?.reasoningLevel;
+    return { execution: {
+      providerId,
+      ...(model && { model }),
+      ...(reasoningLevel && { reasoningLevel }),
+    } satisfies Execution };
   }
 
   bb.agents.registerTool({
@@ -171,12 +194,12 @@ export default function plugin(bb: BbPluginApi) {
         const controller = await liveThread(ctx.threadId, ctx.signal);
         const checked = await checkLaunch(controller, proposal, ctx.signal);
         if (checked.error !== undefined) return toolError(checked.error);
-        const { providerId } = checked;
+        const { execution } = checked;
         const answer = await bb.ui.requestInput({
           threadId: controller.id,
           rendererId: APPROVAL_FORM,
           title: "Delegate to a subsession",
-          payload: { proposal, providerId },
+          payload: { proposal, ...execution },
           timeoutMs: 30 * 60 * 1_000,
           describeSubmission(value) {
             const parsed = approvalValue.safeParse(value);
@@ -191,7 +214,7 @@ export default function plugin(bb: BbPluginApi) {
           return json({ status: "stale proposal", reason: "The source workspace, provider, or ability to add a child changed. Propose again." });
         }
         ctx.signal.throwIfAborted();
-        return json(await launch(current, proposal, providerId, ctx.signal));
+        return json(await launch(current, proposal, execution, ctx.signal));
       } catch (error) {
         // After the form opens, a normal result reaches the controller even if its turn ended.
         return json({ status: "delegation failed", reason: errorText(error) });
@@ -359,7 +382,11 @@ export default function plugin(bb: BbPluginApi) {
           context: { type: "string", description: "Additional context, up to 4,000 characters" },
           workspace: { type: "enum", values: ["shared", "worktree"], default: "shared", description: "Share the checkout or start a separate Git worktree" },
           provider: { type: "string", description: "BB provider ID. Defaults to the controller's provider" },
-          model: { type: "string", description: "Exact model ID for the subsession" },
+          model: { type: "string", description: "Exact model ID. Defaults to the controller's model on the same provider" },
+          "reasoning-level": { type: "string", aliases: ["effort"], description: "Effort ID (also --effort). Defaults to the controller's effort on the same provider" },
+          "service-tier": { type: "string", description: "Service tier ID for the target model" },
+          "permission-mode": { type: "enum", values: permissionMode.options, description: "BB permission mode for the subsession" },
+          option: { type: "string", repeatable: true, placeholder: "id=value", description: "Set a provider session option. Use true or false for toggles" },
           "base-ref": { type: "string", description: "Base branch or ref for a separate worktree" },
           json: { type: "boolean", description: "Emit machine-readable JSON" },
         },
@@ -369,12 +396,15 @@ export default function plugin(bb: BbPluginApi) {
           const proposal = proposalSchema.parse({
             title: options.title, task: options.task, context: options.context,
             workspace: options.workspace, provider: options.provider, model: options.model, base_ref: options["base-ref"],
+            reasoning_level: options["reasoning-level"], service_tier: options["service-tier"],
+            permission_mode: options["permission-mode"],
+            session_options: options.option?.length ? parseSessionOptions(options.option) : undefined,
           });
           const controller = await liveThread(id.data, ctx.signal);
           const checked = await checkLaunch(controller, proposal, ctx.signal);
           if (checked.error !== undefined) throw new Error(checked.error);
           ctx.signal?.throwIfAborted();
-          const result = await launch(controller, proposal, checked.providerId, ctx.signal);
+          const result = await launch(controller, proposal, checked.execution, ctx.signal);
           return {
             exitCode: 0,
             stdout: options.json ? json(result) : `${result.link}  ${result.status}`,

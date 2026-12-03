@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { setImmediate } from "node:timers/promises";
 import { test, type TestContext } from "node:test";
+import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import plugin from "./server.ts";
 
@@ -20,8 +21,14 @@ const proposal = { title: "Review the parser", task: "Inspect the parser and rep
 const provider = { available: true, capabilities: { supportsFork: false } };
 
 type Thread = typeof controller;
+type SpawnRequest = Parameters<BbPluginApi["sdk"]["threads"]["spawn"]>[0];
+type ParentExecution = Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["defaultExecutionOptions"]>>;
+const parentExecution = {
+  model: "gpt-test", reasoningLevel: "xhigh", permissionMode: "auto", serviceTier: "default",
+  source: "client/turn/requested",
+} as const satisfies ParentExecution;
 
-function setup(t: TestContext) {
+function setup(t: TestContext, execution: ParentExecution = parentExecution) {
   const threads = new Map([controller, worker, sibling, unrelated].map((thread) => [thread.id, thread]));
   let latestCompletion = { createdAt: nativeFork.createdAt - 1, seq: 1 };
   let host = createFakePluginHost({
@@ -34,6 +41,10 @@ function setup(t: TestContext) {
       } },
       providers: { list: async () => [{ id: "codex", ...provider }, { id: "claude-code", ...provider }] },
       threads: {
+        defaultExecutionOptions: async ({ threadId }) => {
+          assert.equal(threadId, controller.id);
+          return execution;
+        },
         get: async ({ threadId }) => {
           const thread = threads.get(threadId);
           assert.ok(thread);
@@ -51,13 +62,14 @@ function setup(t: TestContext) {
   const call = (name: string, args: unknown, thread: Thread = controller) =>
     host.harness.behavior.callAgentTool(`subsessions_${name}`, args, { threadId: thread.id, projectId: thread.projectId });
   const callsTo = (path: string) => host.harness.inspection.sdk.callsTo(`threads.${path}`);
+  const spawnRequest = () => (callsTo("spawn") as Array<[SpawnRequest]>)[0][0];
   async function reload() {
     host = await host.harness.lifecycle.reload(plugin);
   }
   function completeForkTurn() {
     latestCompletion = { createdAt: nativeFork.createdAt + 1, seq: latestCompletion.seq + 1 };
   }
-  return { harness: host.harness, threads, call, callsTo, reload, completeForkTurn };
+  return { harness: host.harness, threads, call, callsTo, spawnRequest, reload, completeForkTurn };
 }
 
 function parseResult(result: unknown) {
@@ -76,7 +88,9 @@ test("a declined proposal cannot launch a session", async (t) => {
   await setImmediate();
   const [form] = harness.inspection.pendingInteractions;
   assert.equal(form.threadId, controller.id);
-  assert.deepEqual(form.payload, { providerId: "codex", proposal });
+  assert.deepEqual(form.payload, {
+    providerId: "codex", proposal, model: parentExecution.model, reasoningLevel: parentExecution.reasoningLevel,
+  });
   assert.equal(callsTo("spawn").length, 0);
   harness.behavior.submitInteraction(form.id, { approved: false });
   assert.equal(parseResult(await pending).status, "declined");
@@ -85,30 +99,35 @@ test("a declined proposal cannot launch a session", async (t) => {
 });
 
 test("a fresh session carries the brief to the chosen provider and uses the selected ref", async (t) => {
-  const { harness, call, callsTo } = setup(t);
+  const { harness, call, callsTo, spawnRequest } = setup(t);
   const pending = call("propose", {
     ...proposal, provider: "claude-code", model: "sonnet", workspace: "worktree",
     base_ref: "refs/heads/topic", context: "The grammar is in src/grammar.ts.",
+    reasoning_level: "high", service_tier: "fast", permission_mode: "accept-edits",
+    session_options: { thinking: true, mode: "review" },
   });
   await setImmediate();
   harness.behavior.submitInteraction(harness.inspection.pendingInteractions[0].id, { approved: true });
   assert.equal(parseResult(await pending).threadId, worker.id);
   assert.equal(callsTo("fork").length, 0);
-  const [[request]] = callsTo("spawn") as Array<[{
-    providerId: string; model: string; parentThreadId: string; originPluginId: string;
-    environment: unknown; input: Array<{ text: string }>;
-  }]>;
+  const request = spawnRequest();
   assert.equal(request.providerId, "claude-code");
   assert.equal(request.model, "sonnet");
+  assert.equal(request.reasoningLevel, "high");
+  assert.equal(request.serviceTier, "fast");
+  assert.equal(request.permissionMode, "accept-edits");
+  assert.deepEqual(request.sessionOptions, { thinking: true, mode: "review" });
+  assert.equal(callsTo("defaultExecutionOptions").length, 0);
   assert.equal(request.parentThreadId, controller.id);
   assert.equal(request.originPluginId, "subsessions");
   assert.deepEqual(request.environment, {
     type: "host", hostId: "host_controller",
     workspace: { type: "managed-worktree", baseBranch: { kind: "named", name: "refs/heads/topic" } },
   });
-  assert.equal(request.input.length, 1);
-  assert.ok(request.input[0].text.includes(proposal.task));
-  assert.match(request.input[0].text, /src\/grammar\.ts/);
+  assert.equal(request.input?.length, 1);
+  const [brief] = request.input;
+  assert.ok(brief.type === "text" && brief.text.includes(proposal.task));
+  assert.match(brief.text, /src\/grammar\.ts/);
   await harness.behavior.emitThreadEvent("thread.idle", { thread: worker, lastAssistantText: "Fresh child results are relayed by BB." });
   assert.equal(callsTo("send").length, 0);
 });
@@ -172,24 +191,62 @@ test("the CLI decision fallback requires the same controller and clears the pend
   assert.equal(callsTo("send").length, 2);
 });
 
-test("the CLI starts a new session with the brief in the invoking thread's checkout", async (t) => {
-  const { harness, callsTo } = setup(t);
+test("the CLI starts a new session with the brief, checkout, model and effort of the controller", async (t) => {
+  const { harness, callsTo, spawnRequest } = setup(t);
   const result = await harness.behavior.runCli([
     "start", "--title", proposal.title, "--task", proposal.task, "--json",
   ], { threadId: controller.id });
   assert.equal(result.exitCode, 0, result.stderr);
   assert.equal(parseResult(result.stdout).threadId, worker.id);
-  const [[request]] = callsTo("spawn") as Array<[{
-    providerId: string; parentThreadId: string; parentNotifications: string; senderThreadId: string;
-    environment: unknown; input: Array<{ text: string }>;
-  }]>;
+  const request = spawnRequest();
   assert.equal(request.providerId, controller.providerId);
+  assert.equal(request.model, parentExecution.model);
+  assert.equal(request.reasoningLevel, parentExecution.reasoningLevel);
   assert.equal(request.parentThreadId, controller.id);
   assert.equal(request.senderThreadId, controller.id);
   assert.equal(request.parentNotifications, "auto");
   assert.deepEqual(request.environment, { type: "reuse", environmentId: controller.environmentId });
-  assert.ok(request.input[0].text.includes(proposal.task));
+  const brief = request.input?.[0];
+  assert.ok(brief?.type === "text" && brief.text.includes(proposal.task));
   assert.equal(callsTo("fork").length, 0);
   assert.equal(callsTo("send").length, 0);
   assert.equal(harness.inspection.pendingInteractions.length, 0);
+});
+
+test("the CLI overrides individual execution settings", async (t) => {
+  const { harness, spawnRequest } = setup(t);
+  const result = await harness.behavior.runCli([
+    "start", "--title", proposal.title, "--task", proposal.task, "--effort", "low",
+    "--service-tier", "fast", "--permission-mode", "auto", "--option", "thinking=false", "--option", "mode=review",
+  ], { threadId: controller.id });
+  assert.equal(result.exitCode, 0, result.stderr);
+  const request = spawnRequest();
+  assert.equal(request.model, parentExecution.model);
+  assert.equal(request.reasoningLevel, "low");
+  assert.equal(request.serviceTier, "fast");
+  assert.equal(request.permissionMode, "auto");
+  assert.deepEqual(request.sessionOptions, { thinking: false, mode: "review" });
+});
+
+test("a different provider uses BB defaults for omitted execution settings", async (t) => {
+  const { harness, call, callsTo, spawnRequest } = setup(t);
+  const pending = call("propose", { ...proposal, provider: "claude-code" });
+  await setImmediate();
+  const [form] = harness.inspection.pendingInteractions;
+  assert.deepEqual(form.payload, { providerId: "claude-code", proposal: { ...proposal, provider: "claude-code" } });
+  harness.behavior.submitInteraction(form.id, { approved: true });
+  assert.equal(parseResult(await pending).threadId, worker.id);
+  assert.equal(callsTo("defaultExecutionOptions").length, 0);
+  assert.equal(spawnRequest().model, undefined);
+  assert.equal(spawnRequest().reasoningLevel, undefined);
+});
+
+test("BB resolves defaults when the controller has no execution options yet", async (t) => {
+  const { harness, spawnRequest } = setup(t, null);
+  const result = await harness.behavior.runCli([
+    "start", "--title", proposal.title, "--task", proposal.task,
+  ], { threadId: controller.id });
+  assert.equal(result.exitCode, 0, result.stderr);
+  assert.equal(spawnRequest().model, undefined);
+  assert.equal(spawnRequest().reasoningLevel, undefined);
 });

@@ -7,12 +7,12 @@ description: Propose and coordinate a new BB child session with a focused assign
 
 ## Controller
 
-When a separate agent would help with an independently actionable part of the task, propose one assignment through `subsessions_propose`. The user sees the assignment, its context, provider and workspace in the composer. The tool returns a waiting notice and later delivers the decision and child thread ID. Wait for that result before proposing the same assignment again. If the user declines, continue within the original request.
+When a separate agent would help with an independently actionable part of the task, propose one assignment through `subsessions_propose`. The user sees the assignment, its context, execution settings and workspace in the composer. The tool returns a waiting notice and later delivers the decision and child thread ID. Wait for that result before proposing the same assignment again. If the user declines, continue within the original request.
 
-When the user explicitly asks to launch a subsession now, use `bb subsessions start --title <title> --task <assignment>`. It creates a new linked BB thread immediately in the same checkout by default. Check `bb subsessions start --help` for provider, context and workspace options.
+When the user explicitly asks to launch a subsession now, use `bb subsessions start --title <title> --task <assignment>`. It creates a new linked BB thread immediately in the same checkout by default. Check `bb subsessions start --help` for launch options.
 
 - Include a self-contained `task` and put relevant facts in `context` (`--context` in the CLI). The worker starts without the controller's conversation history.
-- The controller's provider is the default. Set `provider` or `model` to choose another agent configuration. Use `bb provider list` and `bb provider models` to find valid IDs when needed.
+- Omit `provider`, `model` and `reasoning_level` to use the controller's values. With a different provider, BB resolves omitted model and effort for that provider. Use `bb provider list` and `bb provider models <provider-id>` to find valid IDs before overriding execution settings.
 - Pick `workspace: "shared"` for read-only work or work with explicitly disjoint write scopes. Use `"worktree"` for isolated Git edits. A separate worktree starts from commits and does not include uncommitted changes. Provide `base_ref` when the work needs a particular committed ref.
 
 Define expected output and which choices need review. Continue independent work. Use `subsessions_status` to inspect child status and outstanding decisions. Workers can finish more than one turn. Check the actual result and integrate the work in this thread. When a worker requests a decision, read its argument, decide within the user's mandate, and send `subsessions_decision` with `action: "approve"` or `"revise"` and the request's `decision_id`. Ask the user about choices outside that mandate.

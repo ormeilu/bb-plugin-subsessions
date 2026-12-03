@@ -4,7 +4,7 @@ Give an agent a focused assignment and keep the rest of the task in the parent t
 
 ## Pick the context and workspace
 
-Each subsession starts a new conversation with the parent’s assignment and any context it supplies. The parent can choose another configured BB provider or model. Share the current checkout for work that needs its files or choose a separate Git worktree for isolated changes.
+Each subsession starts a new conversation with the parent’s assignment and any context it supplies. The parent’s provider, model and reasoning effort are used by default. The parent can propose another provider, model or effort and set the service tier, permission mode or provider options. Review those settings before starting the subsession. Share the current checkout for work that needs its files or choose a separate Git worktree for isolated changes.
 
 ## Coordinate the work
 

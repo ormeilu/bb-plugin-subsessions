@@ -7,13 +7,19 @@ export const MAX_MESSAGE = 4_000;
 export const threadId = z.string().regex(/^thr_[a-zA-Z0-9_-]+$/).max(100);
 const text = (max: number) => z.string().trim().min(1).max(max);
 const modelId = z.string().trim().min(1).max(150);
+export const permissionMode = z.enum(["accept-edits", "auto", "full"]);
 
 export const proposalSchema = z.object({
   title: text(120).describe("A short title for one independently actionable assignment"),
   task: text(MAX_MESSAGE).describe("The assignment, boundaries, expected result and checkpoints"),
   context: text(MAX_MESSAGE).optional().describe("Relevant facts from the parent that the worker needs to carry out the assignment"),
   provider: modelId.optional().describe("BB provider ID. Defaults to the controller's provider"),
-  model: modelId.optional().describe("Exact model ID for the subsession"),
+  model: modelId.optional().describe("Exact model ID. Defaults to the controller's model on the same provider"),
+  reasoning_level: modelId.optional().describe("Effort ID for the model. Defaults to the controller's effort on the same provider"),
+  service_tier: modelId.optional().describe("Service tier ID for the model, for example default or fast"),
+  permission_mode: permissionMode.optional().describe("BB permission mode. Omit to use BB's inherited setting"),
+  session_options: z.record(modelId, z.union([z.string().min(1), z.boolean()])).optional()
+    .describe("Provider session options keyed by option ID, using the value IDs or booleans listed by bb provider models"),
   workspace: z.enum(["shared", "worktree"]).describe("Use the same checkout or create a separate Git worktree"),
   base_ref: text(255).optional().describe("Base branch or ref for a separate worktree. Defaults to the project default"),
 }).superRefine((proposal, ctx) => {
@@ -24,7 +30,12 @@ export const proposalSchema = z.object({
 
 export type Proposal = z.infer<typeof proposalSchema>;
 
-export const approvalPayload = z.object({ proposal: proposalSchema, providerId: modelId });
+export const approvalPayload = z.object({
+  proposal: proposalSchema,
+  providerId: modelId,
+  model: modelId.optional(),
+  reasoningLevel: modelId.optional(),
+});
 export const approvalValue = z.object({ approved: z.boolean() }).strict();
 
 export const messageSchema = z.object({

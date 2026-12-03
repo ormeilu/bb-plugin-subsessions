@@ -45,6 +45,9 @@ export function registerSubsessionSidebar(app: PluginAppBuilder) {
           padding-left: var(${indentProperty}) !important;
         }
         ${sidebarSelector} button[${disclosureAttribute}] {
+          /* BB takes the expanded toggle out of the row until hover. Reserve
+             its space while the subsession count is visible. */
+          position: relative !important;
           width: auto;
           min-width: 24px;
           padding-inline: 3px;
